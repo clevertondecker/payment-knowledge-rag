@@ -1,0 +1,21 @@
+.env
+__pycache__/
+*.pyc
+.idea/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Python
+*.pyo
+*.egg
+pip-log.txt
+
+# Docker volumes
+pgdata/

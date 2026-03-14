@@ -1,0 +1,276 @@
+# Payment Knowledge Base — RAG Pipeline
+
+RAG (Retrieval-Augmented Generation) system for querying a knowledge base about payment architecture.
+Everything runs locally: PostgreSQL + pgvector, local embeddings (sentence-transformers), local LLMs (Ollama + Llama 3.2 for answers, Mistral for curation).
+
+## Architecture
+
+```
+Document (.md/.txt/.docx)
+     │
+     ▼
+ parser.py         → extracts raw text
+     │
+     ▼
+ chunker.py        → splits into chunks with metadata (section, topic, entity)
+     │
+     ▼
+ embeddings.py     → generates vectors (384 dims) with sentence-transformers
+     │                 and stores everything in PostgreSQL + pgvector
+     ▼
+ hybrid_search.py  → vector search (cosine) + lexical (tsvector) + RRF fusion
+     │
+     ▼
+ answer.py         → builds prompt with context → Ollama (Llama 3.2) → answer with sources
+     │
+     ▼
+ curator.py        → analyzes new content → Ollama (Mistral) → suggests or inserts automatically
+     │
+     ▼
+ main.py           → FastAPI API
+```
+
+## Endpoints
+
+| Method | Route | Description |
+|---|---|---|
+| GET | /health | Checks if the service is running |
+| POST | /query | Asks a question and receives an answer with sources |
+| POST | /ingest | Uploads a file (.md, .txt, .docx) for ingestion |
+| POST | /suggest-placement | Analyzes new content and suggests where to place it (without editing) |
+| POST | /add-content | Analyzes, inserts into the document, and re-ingests automatically |
+
+## Prerequisites
+
+- Python 3.11+
+- Docker / Docker Compose
+- Ollama (brew install ollama)
+
+## Setup
+
+### 1. Configure environment variables
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and adjust if needed. By default it uses local embeddings (OPENAI_API_KEY empty).
+The PostgreSQL port is set to 5433 to avoid conflicts with a local Postgres instance.
+
+### 2. Start PostgreSQL + pgvector
+
+```bash
+docker-compose up -d
+```
+
+Test if the database is running:
+
+```bash
+docker-compose exec postgres psql -Uraguser -dragdb -c "SELECT 1;"
+```
+
+Verify that the tables were created:
+
+```bash
+docker-compose exec postgres psql -Uraguser -dragdb -c "\dt"
+```
+
+### 3. Install Python dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 4. Ingest the payments document
+
+```bash
+python3 -c "from app.ingest.embeddings import ingest_file; ingest_file('docs/payments_knowledge_base.md')"
+```
+
+Verify it was saved to the database:
+
+```bash
+docker-compose exec postgres psql -Uraguser -dragdb -c "SELECT chunk_index, section, topic, entity, length(content) as chars FROM chunks ORDER BY chunk_index;"
+```
+
+### 5. Start the local LLM (Ollama)
+
+In a separate terminal:
+
+```bash
+/opt/homebrew/bin/ollama serve
+```
+
+In another terminal, pull the models (only the first time):
+
+```bash
+ollama pull llama3.2
+ollama pull mistral
+```
+
+### 6. Start the API
+
+```bash
+uvicorn app.main:app --reload --port 8000
+```
+
+## Usage examples
+
+### Query the knowledge base
+
+Ask a question about payments:
+
+```bash
+curl -X POST http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "what is a PSP?"}'
+```
+
+Response includes: answer, sources (sections used with score), confidence rating.
+Works in both English and Portuguese:
+
+```bash
+curl -X POST http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "how does payment routing work?"}'
+```
+
+Out-of-domain questions return "I don't have enough information":
+
+```bash
+curl -X POST http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "what is the capital of France?"}'
+```
+
+### Add new content (automatic)
+
+Full flow: Mistral analyzes → edits the .md → re-ingests → ready for querying.
+
+1. Create a JSON file with the content (avoids encoding issues in the terminal):
+
+```bash
+echo '{"content": "Chargeback is the process by which the cardholder disputes a transaction. The issuing bank reverses the payment and debits the amount from the merchant. There are regulatory deadlines for disputes, usually between 60 and 120 days."}' > /tmp/new_content.json
+```
+
+2. Call the endpoint:
+
+```bash
+curl -X POST http://localhost:8000/add-content \
+  -H "Content-Type: application/json" \
+  -d @/tmp/new_content.json
+```
+
+Expected response:
+```json
+{"action": "EDIT", "message": "Content added to section: ## 19. Glossary", "document_id": 1}
+```
+
+3. Verify that search already finds the new content:
+
+```bash
+curl -X POST http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "what is a chargeback?"}'
+```
+
+### Only check where to place (without editing)
+
+If you prefer to review before inserting, use suggest-placement:
+
+```bash
+echo '{"content": "Tokenization is the process of replacing sensitive card data with a unique token."}' > /tmp/token.json
+curl -X POST http://localhost:8000/suggest-placement \
+  -H "Content-Type: application/json" \
+  -d @/tmp/token.json
+```
+
+Returns a suggestion of where to place the content, without modifying any files.
+
+### Ingest an entire new document
+
+```bash
+curl -X POST http://localhost:8000/ingest \
+  -F "file=@docs/new_document.md"
+```
+
+### Test search directly (without API)
+
+```bash
+# Hybrid search (vector + lexical + RRF)
+python3 -c "from app.retrieval.hybrid_search import hybrid_search; results = hybrid_search('what is a PSP?'); [print(f'[{r.score:.4f}] {r.section}') for r in results]"
+
+# Vector search only
+python3 -c "from app.retrieval.hybrid_search import _search_vector; results = _search_vector('what is a PSP?', 5); print(len(results), 'vector')"
+
+# Lexical search only
+python3 -c "from app.retrieval.hybrid_search import _search_lexical; results = _search_lexical('PSP', 5); print(len(results), 'lexical')"
+```
+
+### Query data in the database
+
+```bash
+# View all chunks
+docker-compose exec postgres psql -Uraguser -dragdb -c "SELECT chunk_index, section, topic, entity, length(content) as chars FROM chunks ORDER BY chunk_index;"
+
+# Preview a chunk
+docker-compose exec postgres psql -Uraguser -dragdb -c "SELECT chunk_index, section, left(content, 100) as preview FROM chunks LIMIT 5;"
+
+# Check embedding dimensions
+docker-compose exec postgres psql -Uraguser -dragdb -c "SELECT vector_dims(embedding) FROM chunks LIMIT 1;"
+```
+
+## Project structure
+
+```
+personal_llm/
+├── .env.example              # environment variables (template)
+├── .env                      # environment variables (local, not committed)
+├── docker-compose.yml        # PostgreSQL + pgvector on port 5433
+├── requirements.txt          # Python dependencies
+├── migrations/
+│   └── 001_schema.sql        # documents, chunks tables + indexes + triggers
+├── app/
+│   ├── main.py               # FastAPI API (5 endpoints)
+│   ├── config.py             # reads .env with pydantic-settings
+│   ├── db.py                 # PostgreSQL + pgvector connection
+│   ├── ingest/
+│   │   ├── parser.py         # reads .md, .txt, .docx → raw text
+│   │   ├── chunker.py        # splits text into chunks by section + metadata
+│   │   └── embeddings.py     # generates embeddings (local or OpenAI) + stores in DB
+│   ├── retrieval/
+│   │   └── hybrid_search.py  # vector + lexical search + RRF fusion
+│   └── generation/
+│       ├── answer.py         # generates answer with Ollama (Llama 3.2) + sources
+│       └── curator.py        # curation: suggests or inserts content (Mistral)
+└── docs/
+    ├── payments_knowledge_base.md      # domain document (edited automatically)
+    └── embeddings_rag_concepts.md      # explanation of RAG concepts
+```
+
+## Components and what each one does
+
+| Component | Function |
+|---|---|
+| sentence-transformers (all-MiniLM-L6-v2) | Generates 384-dim vectors from text |
+| PostgreSQL + pgvector | Stores text + vectors, performs vector and lexical search |
+| Ollama + Llama 3.2 (3B params) | Generates natural language answers |
+| Ollama + Mistral (7B params) | Analyzes and decides where to insert new content |
+| FastAPI + uvicorn | Serves everything via HTTP |
+
+## Troubleshooting
+
+### Port 5432 in use
+If you have a local PostgreSQL, Docker may conflict. The port is configured as 5433 in .env.
+
+### Ollama not responding
+Make sure `ollama serve` is running in another terminal before using the API.
+
+### Vector search returns 0 results
+The ivfflat index needs `lists` compatible with the amount of data. With few chunks, use `lists = 1`.
+
+### JSON error in curl
+Line breaks inside JSON cause errors. Use a file: `echo '{"content": "text"}' > /tmp/input.json` then `curl ... -d @/tmp/input.json`.
+
+### Error "role raguser does not exist"
+Python may be connecting to a local PostgreSQL instead of Docker. Confirm that POSTGRES_PORT=5433 in .env.
